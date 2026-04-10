@@ -1,0 +1,126 @@
+using System.Text;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi.Models;
+using Serilog;
+using CoPetroly.UserService.Data;
+using CoPetroly.UserService.Services;
+
+// Factor 11: Structured logging to stdout
+Log.Logger = new LoggerConfiguration()
+    .WriteTo.Console(outputTemplate:
+        "[{Timestamp:yyyy-MM-dd HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}")
+    .Enrich.FromLogContext()
+    .CreateLogger();
+
+try
+{
+    Log.Information("Starting CoPetroly User Service");
+    var builder = WebApplication.CreateBuilder(args);
+    builder.Host.UseSerilog();
+
+    // Factor 3: Config from environment variables
+    // Factor 4: Backing service (PostgreSQL) as attached resource
+    var connStr = builder.Configuration.GetConnectionString("DefaultConnection")
+        ?? throw new InvalidOperationException("ConnectionStrings__DefaultConnection not set");
+
+    builder.Services.AddDbContext<AppDbContext>(options =>
+        options.UseNpgsql(connStr));
+
+    // Factor 15: Authentication & Authorization
+    var jwtKey = builder.Configuration["Jwt:Key"]
+        ?? throw new InvalidOperationException("Jwt__Key not set");
+
+    builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+        .AddJwtBearer(options =>
+        {
+            options.TokenValidationParameters = new TokenValidationParameters
+            {
+                ValidateIssuer = true,
+                ValidateAudience = true,
+                ValidateLifetime = true,
+                ValidateIssuerSigningKey = true,
+                ValidIssuer = builder.Configuration["Jwt:Issuer"],
+                ValidAudience = builder.Configuration["Jwt:Audience"],
+                IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey))
+            };
+        });
+    builder.Services.AddAuthorization();
+
+    // Factor 13: API First — OpenAPI/Swagger
+    builder.Services.AddControllers();
+    builder.Services.AddEndpointsApiExplorer();
+    builder.Services.AddSwaggerGen(c =>
+    {
+        c.SwaggerDoc("v1", new OpenApiInfo { Title = "CoPetroly User Service", Version = "v1" });
+        c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+        {
+            In = ParameterLocation.Header,
+            Description = "JWT token",
+            Name = "Authorization",
+            Type = SecuritySchemeType.Http,
+            Scheme = "bearer"
+        });
+        c.AddSecurityRequirement(new OpenApiSecurityRequirement
+        {
+            { new OpenApiSecurityScheme { Reference = new OpenApiReference
+                { Type = ReferenceType.SecurityScheme, Id = "Bearer" } }, Array.Empty<string>() }
+        });
+    });
+
+    builder.Services.AddScoped<AuthService>();
+
+    // Factor 14: Telemetry — health checks
+    builder.Services.AddHealthChecks()
+        .AddNpgSql(connStr, name: "postgresql");
+
+    builder.Services.AddCors(o => o.AddDefaultPolicy(p =>
+        p.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
+
+    var app = builder.Build();
+
+    // Factor 12: Admin process — auto-migrate on startup (with retry for container startup)
+    using (var scope = app.Services.CreateScope())
+    {
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        for (var i = 0; i < 10; i++)
+        {
+            try { db.Database.Migrate(); Log.Information("Database migrated successfully"); break; }
+            catch (Exception ex) when (i < 9)
+            {
+                Log.Warning("DB not ready, retrying in 3s... ({Attempt}/10): {Msg}", i + 1, ex.Message);
+                Thread.Sleep(3000);
+            }
+        }
+    }
+
+    app.UseCors();
+    app.UseSerilogRequestLogging();
+
+    // Factor 13: Swagger always available
+    app.UseSwagger();
+    app.UseSwaggerUI();
+
+    app.UseAuthentication();
+    app.UseAuthorization();
+    app.MapControllers();
+
+    // Factor 14: Health check endpoint
+    app.MapHealthChecks("/healthz");
+
+    // Factor 9: Disposability — graceful shutdown
+    var lifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();
+    lifetime.ApplicationStopping.Register(() =>
+        Log.Information("User Service shutting down gracefully..."));
+
+    app.Run();
+}
+catch (Exception ex)
+{
+    Log.Fatal(ex, "User Service terminated unexpectedly");
+}
+finally
+{
+    Log.CloseAndFlush();
+}
